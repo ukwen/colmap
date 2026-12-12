@@ -1,0 +1,104 @@
+name: CineLayers CPU COLMAP build
+
+on:
+  push:
+    branches:
+      - feature/cinelayers-cpu-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-colmap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout fork source
+        uses: actions/checkout@v4
+        with:
+          ref: feature/cinelayers-cpu-build
+          submodules: recursive
+
+      - name: Install CPU build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libboost-program-options-dev libboost-graph-dev libboost-system-dev \
+            libeigen3-dev libopenimageio-dev openimageio-tools libmetis-dev \
+            libgoogle-glog-dev libgtest-dev libgmock-dev libsqlite3-dev \
+            libglew-dev libcgal-dev libceres-dev libsuitesparse-dev \
+            libcurl4-openssl-dev libssl-dev libopenblas-dev liblapack-dev \
+            python3-dev python3-pip python3-venv
+
+      - name: Configure CPU-only COLMAP
+        run: |
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/install" \
+            -DCUDA_ENABLED=OFF \
+            -DHIP_ENABLED=OFF \
+            -DGUI_ENABLED=OFF \
+            -DOPENGL_ENABLED=OFF \
+            -DMVS_ENABLED=OFF \
+            -DONNX_ENABLED=OFF \
+            -DCGAL_ENABLED=OFF \
+            -DLSD_ENABLED=OFF \
+            -DTESTS_ENABLED=OFF \
+            -DCCACHE_ENABLED=ON \
+            -DFETCH_BOOST=ON \
+            -DFETCH_POSELIB=ON \
+            -DFETCH_FAISS=ON
+
+      - name: Build and install COLMAP
+        run: |
+          cmake --build build --parallel 2
+          cmake --install build
+          install/bin/colmap -h
+
+      - name: Build PyCOLMAP wheel against the installed library
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python python/ci/install-build-requirements.py
+          CMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/install" \
+            python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist \
+            --config-settings=cmake.define.CUDA_ENABLED=OFF \
+            --config-settings=cmake.define.MVS_ENABLED=OFF \
+            --config-settings=cmake.define.ONNX_ENABLED=OFF \
+            --config-settings=cmake.define.GENERATE_STUBS=OFF
+          python -m pip install --no-deps dist/*.whl
+          python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); print('Incremental mapper:', hasattr(pycolmap, 'incremental_mapping'))"
+
+      - name: Package runtime
+        run: |
+          mkdir -p artifact
+          cp install/bin/colmap artifact/
+          cp dist/*.whl artifact/
+          ldd install/bin/colmap > artifact/colmap-ldd.txt
+          python3 - <<'PY'
+          import json, platform, subprocess
+          result = subprocess.run(["install/bin/colmap", "-h"], text=True, capture_output=True)
+          with open("artifact/build-manifest.json", "w") as f:
+              json.dump({
+                  "repository": "ukwen/colmap",
+                  "branch": "feature/cinelayers-cpu-build",
+                  "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                  "platform": platform.platform(),
+                  "python": platform.python_version(),
+                  "colmap_help_exit": result.returncode,
+                  "colmap_help_excerpt": (result.stdout + result.stderr)[:4000],
+                  "cuda": False,
+                  "mvs": False
+              }, f, indent=2)
+          PY
+
+      - name: Upload solver and PyCOLMAP wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinelayers-colmap-cpu-linux-x86_64
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
