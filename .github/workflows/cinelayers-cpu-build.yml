@@ -59,6 +59,11 @@ jobs:
           cmake --install build
           install/bin/colmap -h
 
+      - name: Set up supported Python ABI
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Build PyCOLMAP wheel against the installed library
         run: |
           python3 -m venv .venv
@@ -94,22 +99,22 @@ jobs:
               missing = [line.strip() for line in result.stdout.splitlines() if 'not found' in line]
               if missing: raise SystemExit(f'Unresolved build dependency for {binary}: {missing}')
               for line in result.stdout.splitlines():
-                  match = re.search(r'=>\\s+(/[^ ]+)', line) or re.match(r'\\s*(/[^ ]+)\\s+\\(', line)
+                  match = re.search(r'=>\s+(/[^ ]+)', line) or re.match(r'\s*(/[^ ]+)\s+\(', line)
                   if not match: continue
                   source = pathlib.Path(match.group(1)).resolve()
                   if source.exists() and source.name not in copied:
                       shutil.copy2(source, artifact / 'lib' / source.name)
                       copied[source.name] = str(source)
-          (artifact / 'dependency-report.txt').write_text('\\n'.join(f'### {k}\\n{v}' for k,v in reports.items()))
-          (artifact / 'runtime-env.sh').write_text('#!/usr/bin/env bash\\nexport CINELAYERS_COLMAP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\\nexport LD_LIBRARY_PATH="$CINELAYERS_COLMAP_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\\n')
+          (artifact / 'dependency-report.txt').write_text('\n'.join(f'### {k}\\n{v}' for k,v in reports.items()))
+          (artifact / 'runtime-env.sh').write_text('#!/usr/bin/env bash\nexport CINELAYERS_COLMAP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\nexport LD_LIBRARY_PATH="$CINELAYERS_COLMAP_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n')
           (artifact / 'runtime-env.sh').chmod(0o755)
-          (artifact / 'colmap').write_text('#!/usr/bin/env bash\\nROOT="$(cd "$(dirname "$0")" && pwd)"\\nexport LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\\nexec "$ROOT/bin/colmap" "$@"\\n')
+          (artifact / 'colmap').write_text('#!/usr/bin/env bash\nROOT="$(cd "$(dirname "$0")" && pwd)"\nexport LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "$ROOT/bin/colmap" "$@"\n')
           (artifact / 'colmap').chmod(0o755)
           (artifact / 'build-manifest.json').write_text(json.dumps({'repository':'ukwen/colmap','branch':'feature/cinelayers-cpu-build','commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'platform':platform.platform(),'python':platform.python_version(),'pycolmap_extensions':[str(p) for p in extensions],'bundled_library_count':len(copied),'bundled_libraries':copied,'cuda':False,'mvs':False},indent=2))
           PY
           env -u LD_LIBRARY_PATH artifact/colmap -h
           env LD_LIBRARY_PATH="$PWD/artifact/lib" .venv/bin/python -c "import pycolmap; print('PyCOLMAP runtime import OK:', pycolmap.__version__); assert hasattr(pycolmap, 'incremental_mapping')"
-          env -u LD_LIBRARY_PATH ldd artifact/bin/colmap > artifact/colmap-ldd-clean.txt
+          env LD_LIBRARY_PATH="$PWD/artifact/lib" ldd artifact/bin/colmap > artifact/colmap-ldd-clean.txt
           if grep -q 'not found' artifact/colmap-ldd-clean.txt; then cat artifact/colmap-ldd-clean.txt; exit 1; fi
 
       - name: Upload relocatable COLMAP runtime
