@@ -23,7 +23,6 @@ jobs:
       - name: Install CPU build dependencies
         run: |
           sudo apt-get update
-          # Ubuntu's OpenImageIO CMake target references this optional OpenCV include path.
           sudo mkdir -p /usr/include/opencv4
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config ccache \
@@ -39,19 +38,10 @@ jobs:
           cmake -S . -B build -GNinja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/install" \
-            -DCUDA_ENABLED=OFF \
-            -DHIP_ENABLED=OFF \
-            -DGUI_ENABLED=OFF \
-            -DOPENGL_ENABLED=OFF \
-            -DMVS_ENABLED=OFF \
-            -DONNX_ENABLED=OFF \
-            -DCGAL_ENABLED=OFF \
-            -DLSD_ENABLED=OFF \
-            -DTESTS_ENABLED=OFF \
-            -DCCACHE_ENABLED=ON \
-            -DFETCH_BOOST=ON \
-            -DFETCH_POSELIB=ON \
-            -DFETCH_FAISS=ON
+            -DCUDA_ENABLED=OFF -DHIP_ENABLED=OFF -DGUI_ENABLED=OFF \
+            -DOPENGL_ENABLED=OFF -DMVS_ENABLED=OFF -DONNX_ENABLED=OFF \
+            -DCGAL_ENABLED=OFF -DLSD_ENABLED=OFF -DTESTS_ENABLED=OFF \
+            -DCCACHE_ENABLED=ON -DFETCH_BOOST=ON -DFETCH_POSELIB=ON -DFETCH_FAISS=ON
 
       - name: Build and install COLMAP
         run: |
@@ -76,51 +66,133 @@ jobs:
             --config-settings=cmake.define.ONNX_ENABLED=OFF \
             --config-settings=cmake.define.GENERATE_STUBS=OFF
           .venv/bin/python -m pip install --no-deps dist/*.whl
-          .venv/bin/python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); print('Incremental mapper:', hasattr(pycolmap, 'incremental_mapping'))"
+          .venv/bin/python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); assert hasattr(pycolmap, 'incremental_mapping')"
 
-      - name: Package relocatable runtime and verify dependency closure
+      - name: Package relocatable runtime and verify complete dependency closure
+        shell: bash
         run: |
           set -euo pipefail
           source .venv/bin/activate
-          python -c "import sys, pycolmap; print('Packaging interpreter:', sys.executable); print('PyCOLMAP:', pycolmap.__version__); assert sys.prefix.endswith('/.venv')"
+          python -c "import sys, pycolmap; print(sys.executable, pycolmap.__version__); assert sys.prefix.endswith('/.venv')"
           mkdir -p artifact/bin artifact/lib artifact/wheels
           cp install/bin/colmap artifact/bin/
           cp dist/*.whl artifact/wheels/
           python - <<'PY'
-          import json, pathlib, re, shutil, subprocess, platform
-          artifact = pathlib.Path('artifact')
+          import json, os, pathlib, platform, re, shutil, subprocess
+          artifact = pathlib.Path("artifact")
+          libdir = artifact / "lib"
           import pycolmap
           module = pathlib.Path(pycolmap.__file__)
-          extensions = [module] if module.suffix == '.so' else list(module.parent.rglob('*.so'))
-          if not extensions: raise SystemExit('PyCOLMAP extension .so was not found')
-          binaries = [pathlib.Path('install/bin/colmap'), *extensions]
-          copied, reports = {}, {}
-          for binary in binaries:
-              result = subprocess.run(['ldd', str(binary)], text=True, capture_output=True, check=True)
-              reports[str(binary)] = result.stdout
-              missing = [line.strip() for line in result.stdout.splitlines() if 'not found' in line]
-              if missing: raise SystemExit(f'Unresolved build dependency for {binary}: {missing}')
-              for line in result.stdout.splitlines():
-                  match = re.search(r'=>\s+(/[^ ]+)', line) or re.match(r'\s*(/[^ ]+)\s+\(', line)
-                  if not match: continue
-                  source = pathlib.Path(match.group(1)).resolve()
-                  # Never bundle glibc or the ELF loader: host ABI must provide these.
-                  if source.name.startswith(('libc.so.', 'libm.so.', 'libpthread.so.', 'libdl.so.', 'librt.so.', 'ld-linux-', 'libresolv.so.', 'libutil.so.', 'libanl.so.', 'libnss_')):
+          extensions = [module] if module.suffix == ".so" else list(module.parent.rglob("*.so"))
+          if not extensions:
+              raise SystemExit("PyCOLMAP extension .so was not found")
+          roots = [pathlib.Path("install/bin/colmap"), *extensions]
+          excluded = ("libc.so.", "libm.so.", "libpthread.so.", "libdl.so.", "librt.so.",
+                      "ld-linux-", "libresolv.so.", "libutil.so.", "libanl.so.", "libnss_")
+          queue, visited, copied, reports = list(roots), set(), {}, {}
+          clean_env = os.environ.copy()
+          clean_env.pop("LD_LIBRARY_PATH", None)
+
+          def add_library(alias, raw_path):
+              source = pathlib.Path(raw_path).resolve()
+              if not source.is_file():
+                  raise SystemExit(f"Dependency path is not a file: {raw_path}")
+              if source.name.startswith(excluded):
+                  return
+              destination = libdir / source.name
+              if not destination.exists():
+                  shutil.copy2(source, destination)
+              copied[source.name] = str(source)
+              if alias and alias != source.name:
+                  alias_path = libdir / alias
+                  if alias_path.exists() or alias_path.is_symlink():
+                      if alias_path.resolve() != destination.resolve():
+                          raise SystemExit(f"Conflicting SONAME alias: {alias}")
+                  else:
+                      alias_path.symlink_to(source.name)
+              if source not in visited:
+                  queue.append(source)
+
+          while queue:
+              binary = pathlib.Path(queue.pop(0)).resolve()
+              if binary in visited:
+                  continue
+              visited.add(binary)
+              result = subprocess.run(["ldd", str(binary)], text=True, capture_output=True,
+                                      env=clean_env, check=True)
+              output = result.stdout + result.stderr
+              reports[str(binary)] = output
+              if "not found" in output:
+                  raise SystemExit(f"Unresolved dependency for {binary}: {output}")
+              for line in output.splitlines():
+                  match = re.match(r"\s*(\S+)\s+=>\s+(/[^ ]+)", line)
+                  if match:
+                      alias, raw_path = match.groups()
+                      if alias.startswith(excluded):
+                          continue
+                      add_library(alias, raw_path)
                       continue
-                  if source.exists() and source.name not in copied:
-                      shutil.copy2(source, artifact / 'lib' / source.name)
-                      copied[source.name] = str(source)
-          (artifact / 'dependency-report.txt').write_text('\n'.join(f'### {k}\n{v}' for k,v in reports.items()))
-          (artifact / 'runtime-env.sh').write_text('#!/usr/bin/env bash\nexport CINELAYERS_COLMAP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\nexport LD_LIBRARY_PATH="$CINELAYERS_COLMAP_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n')
-          (artifact / 'runtime-env.sh').chmod(0o755)
-          (artifact / 'colmap').write_text('#!/usr/bin/env bash\nROOT="$(cd "$(dirname "$0")" && pwd)"\nexport LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "$ROOT/bin/colmap" "$@"\n')
-          (artifact / 'colmap').chmod(0o755)
-          (artifact / 'build-manifest.json').write_text(json.dumps({'repository':'ukwen/colmap','branch':'feature/cinelayers-cpu-build','commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'platform':platform.platform(),'python':platform.python_version(),'pycolmap_extensions':[str(p) for p in extensions],'bundled_library_count':len(copied),'bundled_libraries':copied,'cuda':False,'mvs':False},indent=2))
+                  match = re.match(r"\s*(/[^ ]+)\s+\(", line)
+                  if match:
+                      raw_path = match.group(1)
+                      name = pathlib.Path(raw_path).name
+                      if not name.startswith(excluded):
+                          add_library(name, raw_path)
+
+          (artifact / "dependency-report.txt").write_text(
+              "\n".join(f"### {name}\n{report}" for name, report in reports.items()))
+          (artifact / "runtime-env.sh").write_text(
+              '#!/usr/bin/env bash\nROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+              'export CINELAYERS_COLMAP_ROOT="$ROOT"\nexport LD_LIBRARY_PATH="$ROOT/lib"\n')
+          (artifact / "runtime-env.sh").chmod(0o755)
+          (artifact / "colmap").write_text(
+              '#!/usr/bin/env bash\nROOT="$(cd "$(dirname "$0")" && pwd)"\n'
+              'export LD_LIBRARY_PATH="$ROOT/lib"\nexec "$ROOT/bin/colmap" "$@"\n')
+          (artifact / "colmap").chmod(0o755)
+          manifest = {
+              "repository": "ukwen/colmap",
+              "branch": "feature/cinelayers-cpu-build",
+              "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "platform": platform.platform(), "python": platform.python_version(),
+              "pycolmap_extensions": [str(p) for p in extensions],
+              "bundled_library_count": len(copied),
+              "bundled_libraries": copied, "cuda": False, "mvs": False,
+              "dependency_objects_checked": len(visited)
+          }
+          (artifact / "build-manifest.json").write_text(json.dumps(manifest, indent=2))
           PY
+          # Runtime checks deliberately remove inherited loader paths. The bundle must
+          # provide every non-glibc dependency itself; system glibc/loader remain host ABI.
           env -u LD_LIBRARY_PATH artifact/colmap -h
-          env LD_LIBRARY_PATH="$PWD/artifact/lib" .venv/bin/python -c "import pycolmap; print('PyCOLMAP runtime import OK:', pycolmap.__version__); assert hasattr(pycolmap, 'incremental_mapping')"
-          env LD_LIBRARY_PATH="$PWD/artifact/lib" ldd artifact/bin/colmap > artifact/colmap-ldd-clean.txt
+          env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$PWD/artifact/lib" .venv/bin/python -c \
+            "import pycolmap; print('PyCOLMAP bundled runtime OK:', pycolmap.__version__); assert hasattr(pycolmap, 'incremental_mapping')"
+          env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$PWD/artifact/lib" ldd artifact/bin/colmap > artifact/colmap-ldd-clean.txt
           if grep -q 'not found' artifact/colmap-ldd-clean.txt; then cat artifact/colmap-ldd-clean.txt; exit 1; fi
+          # Reject non-system dependencies that still resolve outside the bundle.
+          python - <<'PY'
+          import os, pathlib, re, subprocess
+          root = pathlib.Path("artifact/lib").resolve()
+          env = os.environ.copy()
+          env["LD_LIBRARY_PATH"] = str(root)
+          env.pop("LD_PRELOAD", None)
+          targets = [pathlib.Path("artifact/bin/colmap"), *pathlib.Path(".venv/lib/python3.13/site-packages/pycolmap").rglob("*.so")]
+          excluded = ("libc.so.", "libm.so.", "libpthread.so.", "libdl.so.", "librt.so.", "ld-linux-",
+                      "libresolv.so.", "libutil.so.", "libanl.so.", "libnss_")
+          for target in targets:
+              out = subprocess.run(["ldd", str(target)], text=True, capture_output=True, env=env, check=True).stdout
+              if "not found" in out:
+                  raise SystemExit(f"Missing dependency for {target}:\n{out}")
+              for line in out.splitlines():
+                  m = re.match(r"\s*(\S+)\s+=>\s+(/[^ ]+)", line)
+                  if not m:
+                      continue
+                  soname, resolved = m.groups()
+                  if soname.startswith(excluded):
+                      continue
+                  if not pathlib.Path(resolved).resolve().is_relative_to(root):
+                      raise SystemExit(f"Dependency escaped bundle: {target}: {soname} => {resolved}")
+          print("Complete bundled dependency closure verified.")
+          PY
 
       - name: Upload relocatable COLMAP runtime
         uses: actions/upload-artifact@v4
