@@ -74,30 +74,45 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); print('Incremental mapper:', hasattr(pycolmap, 'incremental_mapping'))"
 
-      - name: Package runtime
+      - name: Package relocatable runtime and verify dependency closure
         run: |
-          mkdir -p artifact
-          cp install/bin/colmap artifact/
-          cp dist/*.whl artifact/
-          ldd install/bin/colmap > artifact/colmap-ldd.txt
+          mkdir -p artifact/bin artifact/lib artifact/wheels
+          cp install/bin/colmap artifact/bin/
+          cp dist/*.whl artifact/wheels/
           python3 - <<'PY'
-          import json, platform, subprocess
-          result = subprocess.run(["install/bin/colmap", "-h"], text=True, capture_output=True)
-          with open("artifact/build-manifest.json", "w") as f:
-              json.dump({
-                  "repository": "ukwen/colmap",
-                  "branch": "feature/cinelayers-cpu-build",
-                  "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                  "platform": platform.platform(),
-                  "python": platform.python_version(),
-                  "colmap_help_exit": result.returncode,
-                  "colmap_help_excerpt": (result.stdout + result.stderr)[:4000],
-                  "cuda": False,
-                  "mvs": False
-              }, f, indent=2)
+          import json, pathlib, re, shutil, subprocess, platform
+          artifact = pathlib.Path('artifact')
+          import pycolmap
+          module = pathlib.Path(pycolmap.__file__)
+          extensions = [module] if module.suffix == '.so' else list(module.parent.rglob('*.so'))
+          if not extensions: raise SystemExit('PyCOLMAP extension .so was not found')
+          binaries = [pathlib.Path('install/bin/colmap'), *extensions]
+          copied, reports = {}, {}
+          for binary in binaries:
+              result = subprocess.run(['ldd', str(binary)], text=True, capture_output=True, check=True)
+              reports[str(binary)] = result.stdout
+              missing = [line.strip() for line in result.stdout.splitlines() if 'not found' in line]
+              if missing: raise SystemExit(f'Unresolved build dependency for {binary}: {missing}')
+              for line in result.stdout.splitlines():
+                  match = re.search(r'=>\\s+(/[^ ]+)', line) or re.match(r'\\s*(/[^ ]+)\\s+\\(', line)
+                  if not match: continue
+                  source = pathlib.Path(match.group(1)).resolve()
+                  if source.exists() and source.name not in copied:
+                      shutil.copy2(source, artifact / 'lib' / source.name)
+                      copied[source.name] = str(source)
+          (artifact / 'dependency-report.txt').write_text('\\n'.join(f'### {k}\\n{v}' for k,v in reports.items()))
+          (artifact / 'runtime-env.sh').write_text('#!/usr/bin/env bash\\nexport CINELAYERS_COLMAP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\\nexport LD_LIBRARY_PATH="$CINELAYERS_COLMAP_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\\n')
+          (artifact / 'runtime-env.sh').chmod(0o755)
+          (artifact / 'colmap').write_text('#!/usr/bin/env bash\\nROOT="$(cd "$(dirname "$0")" && pwd)"\\nexport LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\\nexec "$ROOT/bin/colmap" "$@"\\n')
+          (artifact / 'colmap').chmod(0o755)
+          (artifact / 'build-manifest.json').write_text(json.dumps({'repository':'ukwen/colmap','branch':'feature/cinelayers-cpu-build','commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'platform':platform.platform(),'python':platform.python_version(),'pycolmap_extensions':[str(p) for p in extensions],'bundled_library_count':len(copied),'bundled_libraries':copied,'cuda':False,'mvs':False},indent=2))
           PY
+          env -u LD_LIBRARY_PATH artifact/colmap -h
+          env LD_LIBRARY_PATH="$PWD/artifact/lib" .venv/bin/python -c "import pycolmap; print('PyCOLMAP runtime import OK:', pycolmap.__version__); assert hasattr(pycolmap, 'incremental_mapping')"
+          env -u LD_LIBRARY_PATH ldd artifact/bin/colmap > artifact/colmap-ldd-clean.txt
+          if grep -q 'not found' artifact/colmap-ldd-clean.txt; then cat artifact/colmap-ldd-clean.txt; exit 1; fi
 
-      - name: Upload solver and PyCOLMAP wheel
+      - name: Upload relocatable COLMAP runtime
         uses: actions/upload-artifact@v4
         with:
           name: cinelayers-colmap-cpu-linux-x86_64
