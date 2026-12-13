@@ -80,10 +80,13 @@ jobs:
 
       - name: Package relocatable runtime and verify dependency closure
         run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python -c "import sys, pycolmap; print('Packaging interpreter:', sys.executable); print('PyCOLMAP:', pycolmap.__version__); assert sys.prefix.endswith('/.venv')"
           mkdir -p artifact/bin artifact/lib artifact/wheels
           cp install/bin/colmap artifact/bin/
           cp dist/*.whl artifact/wheels/
-          .venv/bin/python - <<'PY'
+          python - <<'PY'
           import json, pathlib, re, shutil, subprocess, platform
           artifact = pathlib.Path('artifact')
           import pycolmap
