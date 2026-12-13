@@ -102,10 +102,13 @@ jobs:
                   match = re.search(r'=>\s+(/[^ ]+)', line) or re.match(r'\s*(/[^ ]+)\s+\(', line)
                   if not match: continue
                   source = pathlib.Path(match.group(1)).resolve()
+                  # Never bundle glibc or the ELF loader: host ABI must provide these.
+                  if source.name.startswith(('libc.so.', 'libm.so.', 'libpthread.so.', 'libdl.so.', 'librt.so.', 'ld-linux-', 'libresolv.so.', 'libutil.so.', 'libanl.so.', 'libnss_')):
+                      continue
                   if source.exists() and source.name not in copied:
                       shutil.copy2(source, artifact / 'lib' / source.name)
                       copied[source.name] = str(source)
-          (artifact / 'dependency-report.txt').write_text('\n'.join(f'### {k}\\n{v}' for k,v in reports.items()))
+          (artifact / 'dependency-report.txt').write_text('\n'.join(f'### {k}\n{v}' for k,v in reports.items()))
           (artifact / 'runtime-env.sh').write_text('#!/usr/bin/env bash\nexport CINELAYERS_COLMAP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\nexport LD_LIBRARY_PATH="$CINELAYERS_COLMAP_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n')
           (artifact / 'runtime-env.sh').chmod(0o755)
           (artifact / 'colmap').write_text('#!/usr/bin/env bash\nROOT="$(cd "$(dirname "$0")" && pwd)"\nexport LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "$ROOT/bin/colmap" "$@"\n')
