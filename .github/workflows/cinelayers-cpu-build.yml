@@ -84,7 +84,7 @@ jobs:
           mkdir -p artifact/bin artifact/lib artifact/wheels
           cp install/bin/colmap artifact/bin/
           cp dist/*.whl artifact/wheels/
-          python3 - <<'PY'
+          .venv/bin/python - <<'PY'
           import json, pathlib, re, shutil, subprocess, platform
           artifact = pathlib.Path('artifact')
           import pycolmap
