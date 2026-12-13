@@ -67,17 +67,16 @@ jobs:
       - name: Build PyCOLMAP wheel against the installed library
         run: |
           python3 -m venv .venv
-          . .venv/bin/activate
-          python -m pip install --upgrade pip
-          python python/ci/install-build-requirements.py
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python python/ci/install-build-requirements.py
           CMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/install" \
-            python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist \
+            .venv/bin/python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist \
             --config-settings=cmake.define.CUDA_ENABLED=OFF \
             --config-settings=cmake.define.MVS_ENABLED=OFF \
             --config-settings=cmake.define.ONNX_ENABLED=OFF \
             --config-settings=cmake.define.GENERATE_STUBS=OFF
-          python -m pip install --no-deps dist/*.whl
-          python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); print('Incremental mapper:', hasattr(pycolmap, 'incremental_mapping'))"
+          .venv/bin/python -m pip install --no-deps dist/*.whl
+          .venv/bin/python -c "import pycolmap; print('PyCOLMAP', pycolmap.__version__); print('Incremental mapper:', hasattr(pycolmap, 'incremental_mapping'))"
 
       - name: Package relocatable runtime and verify dependency closure
         run: |
